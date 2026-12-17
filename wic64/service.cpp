@@ -237,7 +237,7 @@ namespace WiC64 {
 
         response->isEmpty()
             ? service->finalizeRequest("Request handled successfully", true)
-            : response->isQueued()
+            : (response->isQueued() || response->reader)
                 ? service->sendQueuedResponse()
                 : service->sendStaticResponse();
     }
@@ -284,8 +284,11 @@ namespace WiC64 {
             ? WIC64_QUEUE_ITEM_SIZE
             : service->bytes_remaining;
 
-        if (xQueueReceive(response->queue(), transferQueueReceiveBuffer, pdMS_TO_TICKS(transferTimeout)) != pdTRUE) {
-            ESP_LOGW(TAG, "Could not read next item from response queue in %dms", transferTimeout);
+        bool ready = response->reader
+            ? response->reader->read(transferQueueReceiveBuffer, size)
+            : xQueueReceive(response->queue(), transferQueueReceiveBuffer, pdMS_TO_TICKS(transferTimeout)) == pdTRUE;
+        if (!ready) {
+            ESP_LOGW(TAG, "Failed to obtain next response block");
             onResponseAborted(NULL, service->bytes_remaining);
             return;
         }

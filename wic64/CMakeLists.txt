@@ -5,6 +5,7 @@ idf_component_register(
     SRCS "settings.cpp"
     SRCS "connection.cpp"
     SRCS "httpClient.cpp"
+    SRCS "httpBody.cpp"
     SRCS "tcpClient.cpp"
     SRCS "userport.cpp"
     SRCS "service.cpp"
@@ -61,3 +62,23 @@ idf_component_register(
     REQUIRES "Adafruit_SSD1306"
     REQUIRES "OneButtonComponent"
 )
+
+# Keep this private to the HTTP reader. The ESP32 ROM compressor has a
+# fixed workspace too large for WiC64 alongside Wi-Fi and TLS.
+include(FetchContent)
+FetchContent_Declare(wic64_zlib
+    URL https://zlib.net/fossils/zlib-1.4.tar.gz https://zlib.net/zlib-1.4.tar.gz
+    URL_HASH SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584)
+FetchContent_GetProperties(wic64_zlib)
+if(NOT wic64_zlib_POPULATED)
+    FetchContent_Populate(wic64_zlib)
+endif()
+set(codec_sources "")
+foreach(src adler32 deflate inflate inffast inftrees trees zutil)
+    list(APPEND codec_sources "${wic64_zlib_SOURCE_DIR}/${src}.c")
+endforeach()
+target_sources(${COMPONENT_LIB} PRIVATE ${codec_sources})
+set_source_files_properties(${codec_sources} httpBody.cpp PROPERTIES
+    COMPILE_DEFINITIONS "Z_PREFIX;NO_GZIP"
+    INCLUDE_DIRECTORIES "${wic64_zlib_SOURCE_DIR}"
+    COMPILE_OPTIONS "-Os")

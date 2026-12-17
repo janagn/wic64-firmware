@@ -1,5 +1,6 @@
 #include "wic64.h"
 #include "httpClient.h"
+#include "httpBody.h"
 #include "utilities.h"
 #include "settings.h"
 #include "auth.h"
@@ -20,6 +21,20 @@
 #include "WString.h"
 
 namespace WiC64 {
+    namespace {
+        class HttpBodySource final : public BodySource {
+            esp_http_client_handle_t client;
+        public:
+            explicit HttpBodySource(esp_http_client_handle_t client) : client(client) {}
+            int read(uint8_t *dst, uint32_t capacity) override {
+                return esp_http_client_read(client, reinterpret_cast<char *>(dst), capacity);
+            }
+            bool complete() override {
+                return esp_http_client_is_complete_data_received(client);
+            }
+        };
+    }
+
     const char* HttpClient::TAG = "HTTPCLIENT";
 
     extern HttpClient* httpClient;
@@ -95,7 +110,6 @@ namespace WiC64 {
         // passed by reference to the queue transfer task later on
         static int32_t content_length;
 
-        int32_t size = 0;
         int32_t result;
 
         int64_t request_content_length = method == HTTP_METHOD_POST
@@ -331,22 +345,36 @@ namespace WiC64 {
             // content_length variable via the pvParameters argument.
             xTaskCreatePinnedToCore(queueTask, "SENDER", 4096, &content_length, 30, NULL, 1);
         }
-        else { // Content-Length <= 0xffff, not send by server or Transfer-Encoding: chunked
-            if (content_length == 0) {
-                ESP_LOGI(TAG, "Reading response data of unknown length (up to 64kb)");
+        else {
+            HttpBodySource source(m_client);
+            Data *response = command->response();
+            if (content_length) {
+                if (!readExact(source, transferBuffer, content_length) || !source.complete()) {
+                    command->error(Command::NETWORK_ERROR, "Incomplete HTTP response", "!0");
+                    goto ERROR;
+                }
+                response->set(transferBuffer, content_length);
             } else {
-                ESP_LOGI(TAG, "Reading %d bytes of response data", content_length);
+                uint32_t length, stored;
+                BodyResult rc = readUnknown(source,
+                    method == HTTP_METHOD_GET && command->supportsQueuedResponse(),
+                    transferBuffer, transferQueueSendBuffer, WIC64_QUEUE_ITEM_SIZE,
+                    length, stored, response->reader);
+                if (rc != BodyResult::Ok) {
+                    ESP_LOGW(TAG, "HTTP body rejected (%d), free heap %u", int(rc), esp_get_free_heap_size());
+                    if (rc == BodyResult::TooLarge)
+                        command->error(Command::CLIENT_ERROR, "HTTP response exceeds buffer", "!0");
+                    else if (rc == BodyResult::Incomplete)
+                        command->error(Command::NETWORK_ERROR, "Incomplete HTTP response", "!0");
+                    else
+                        command->error(Command::INTERNAL_ERROR, "HTTP buffering failed", "!0");
+                    goto ERROR;
+                }
+                ESP_LOGI(TAG, "Complete HTTP body %u bytes, stored %u, heap %u",
+                         length, stored, esp_get_free_heap_size());
+                if (response->reader) response->streamed(length);
+                else response->set(transferBuffer, length);
             }
-
-            // Read up to 64kb from the connection into the static transfer buffer
-            if ((size = esp_http_client_read(m_client, (char*) transferBuffer, 0xffff)) == -1) {
-                ESP_LOGE(TAG, "Read error");
-                command->error(Command::NETWORK_ERROR, "Failed to read HTTP response", "!0");
-                goto ERROR;
-            }
-            ESP_LOGI(TAG, "Read %d bytes", size);
-
-            command->response()->set(transferBuffer, size);
         }
 
     DONE:
@@ -399,27 +427,25 @@ namespace WiC64 {
     void HttpClient::queueTask(void *content_length_ptr) {
         int32_t content_length = *((int32_t *) content_length_ptr);
 
-        int32_t bytes_read = 0;
-        int32_t total_bytes_read = 0;
-        ESP_LOGD(TAG, "Client queue task queueing %d bytes...", content_length);
-
-        do {
-            bytes_read = esp_http_client_read(httpClient->handle(), (char*) transferQueueSendBuffer, WIC64_QUEUE_ITEM_SIZE);
-
-            if (bytes_read == -1) {
-                ESP_LOGE(TAG, "Read Error");
+        HttpBodySource source(httpClient->handle());
+        while (content_length > 0) {
+            uint32_t count = content_length < WIC64_QUEUE_ITEM_SIZE
+                ? content_length : WIC64_QUEUE_ITEM_SIZE;
+            // Service consumes whole blocks except the last. Never enqueue
+            // an unfilled block after a short or stalled network read.
+            if (!readExact(source, transferQueueSendBuffer, count) ||
+                (count == uint32_t(content_length) && !source.complete())) {
+                ESP_LOGE(TAG, "Incomplete queued HTTP body");
                 httpClient->closeConnection();
                 break;
             }
-            ESP_LOGV(TAG, "Queueing %d bytes", WIC64_QUEUE_ITEM_SIZE);
             if (xQueueSend(transferQueue, transferQueueSendBuffer, pdMS_TO_TICKS(transferTimeout)) != pdTRUE) {
                 ESP_LOGW(TAG, "Could not send to queue for more than %dms", transferTimeout);
                 httpClient->closeConnection();
                 break;
             }
-            total_bytes_read += bytes_read;
-
-        } while (total_bytes_read < content_length);
+            content_length -= count;
+        }
 
         ESP_LOGV(TAG, "Queueing task deleting itself");
         vTaskDelete(NULL);

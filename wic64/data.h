@@ -6,6 +6,8 @@
 #include "freertos/queue.h"
 
 #include "wic64.h"
+#include "responseReader.h"
+#include <memory>
 
 namespace WiC64 {
     class Data {
@@ -18,6 +20,11 @@ namespace WiC64 {
 
             QueueHandle_t m_queue = NULL;
         public:
+            // A pull response uses transferBuffer as packed storage rather
+            // than queue memory. Destruction also covers header/body aborts.
+            std::unique_ptr<ResponseReader> reader;
+            void streamed(uint32_t size) { m_size = size; }
+
             Data();
             Data(uint8_t* data, uint32_t size);
 
