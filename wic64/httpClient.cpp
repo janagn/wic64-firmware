@@ -263,7 +263,7 @@ namespace WiC64 {
 
         ESP_LOGI(TAG, "Request sent, fetching response headers");
 
-        if ((result = esp_http_client_fetch_headers(m_client)) == ESP_FAIL) {
+        if ((result = esp_http_client_fetch_headers(m_client)) < 0) {
 
             if (canRetry(command) && !command->request()->payload()->isQueued()) {
                 ESP_LOGW(TAG, "Failed to fetch headers, retrying %d more time%s...",
@@ -306,6 +306,11 @@ namespace WiC64 {
         if (m_statusCode >= 400) {
             ESP_LOGE(TAG, "Received HTTP status code %d >= 400", m_statusCode);
             command->error(Command::SERVER_ERROR, statusToString(m_statusCode), "!0");
+            goto ERROR;
+        }
+
+        if (content_length >= 0x10000 && !command->supportsQueuedResponse()) {
+            command->error(Command::CLIENT_ERROR, "Response needs extended protocol", "!0");
             goto ERROR;
         }
 
