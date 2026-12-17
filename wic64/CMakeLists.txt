@@ -56,6 +56,7 @@ idf_component_register(
     REQUIRES "wic64"
     REQUIRES "esp-tls" # needs to be included *before* arduino, else arduino hijacks esp_tls.h
     REQUIRES "arduino"
+    PRIV_REQUIRES "tcp_transport"
     REQUIRES "nghttp" # http_parser.h, used by esp_http_client
     REQUIRES "Adafruit-GFX-Library"
     REQUIRES "Adafruit_BusIO"

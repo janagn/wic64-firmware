@@ -13,3 +13,8 @@ endforeach()
 foreach(lib mbedtls mbedx509 mbedcrypto)
     target_compile_options(${lib} PRIVATE -Os)
 endforeach()
+
+# ESP-IDF 4.4 restarts its timeout on each low-level read. Interpose only
+# in esp_http_client, leaving other users of tcp_transport untouched.
+idf_component_get_property(http_lib esp_http_client COMPONENT_LIB)
+target_compile_definitions(${http_lib} PRIVATE esp_transport_read=wic64_http_transport_read)

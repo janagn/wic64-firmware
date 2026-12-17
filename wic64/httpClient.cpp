@@ -1,6 +1,9 @@
 #include "wic64.h"
 #include "httpClient.h"
 #include "httpBody.h"
+#include "httpDeadline.h"
+#include "esp_transport.h"
+#include <cerrno>
 #include "utilities.h"
 #include "settings.h"
 #include "auth.h"
@@ -19,6 +22,17 @@
 
 #include "esp_http_client.h"
 #include "WString.h"
+
+// The IDF read loop also consumes chunk framing, which generates no
+// HTTP_EVENT_ON_DATA callbacks. Check before every socket/TLS read.
+extern "C" int wic64_http_transport_read(esp_transport_handle_t transport,
+                                          char *out, int size, int timeout) {
+    if (!WiC64::HttpDeadline::limit(millis(), timeout)) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    return esp_transport_read(transport, out, size, timeout);
+}
 
 namespace WiC64 {
     namespace {
@@ -165,6 +179,8 @@ namespace WiC64 {
             }
         } else {
             esp_http_client_set_method(m_client, method);
+            // The remote timeout applies to one request, even on a reused client.
+            esp_http_client_set_timeout_ms(m_client, config.timeout_ms);
 
             if (esp_http_client_set_url(m_client, url) == ESP_FAIL) {
                 ESP_LOGE(TAG, "Failed to parse URL");
@@ -355,11 +371,21 @@ namespace WiC64 {
                 }
                 response->set(transferBuffer, content_length);
             } else {
+                // Include GET connection time and retries. A queued POST may
+                // have spent much longer uploading through the user port.
+                HttpDeadline deadline(method == HTTP_METHOD_GET
+                    ? uint32_t(timeRequestStarted) : millis(), remoteTimeout);
                 uint32_t length, stored;
                 BodyResult rc = readUnknown(source,
                     method == HTTP_METHOD_GET && command->supportsQueuedResponse(),
                     transferBuffer, transferQueueSendBuffer, WIC64_QUEUE_ITEM_SIZE,
                     length, stored, response->reader);
+                // Also reject a final read or compression pass that finished late.
+                if (deadline.expired(millis())) {
+                    response->reader.reset();
+                    command->error(Command::NETWORK_ERROR, "HTTP response timed out", "!0");
+                    goto ERROR;
+                }
                 if (rc != BodyResult::Ok) {
                     ESP_LOGW(TAG, "HTTP body rejected (%d), free heap %u", int(rc), esp_get_free_heap_size());
                     if (rc == BodyResult::TooLarge)
