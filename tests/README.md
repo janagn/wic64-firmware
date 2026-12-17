@@ -22,19 +22,44 @@ source directory pass -DFETCHCONTENT_SOURCE_DIR_WIC64_ZLIB=/path/to/zlib-1.4
 to idf.py. Networking libraries are optimized for size to keep the existing
 1 MiB app partitions.
 
-After an idf.py build, run the host test from the firmware root on Linux
-with a representative compressible aircraft feed larger than 65,535 bytes.
-It must remain compressible when repeated to 178,808 bytes. No feed files
-are committed or requested over the network.
+## Timeout behaviour
 
-    z=build/_deps/wic64_zlib-src
-    t=$(mktemp -d)
-    for f in adler32 deflate inflate inffast inftrees trees zutil; do
-        cc -Os -DZ_PREFIX -DNO_GZIP -c "$z/$f.c" -o "$t/$f.o" || exit 1
-    done
-    c++ -std=c++11 -Wall -Wextra -fsanitize=address,undefined -DZ_PREFIX -DNO_GZIP \
-        -Iwic64 -I"$z" tests/httpBody.cpp wic64/httpBody.cpp "$t"/*.o -o "$t/replay"
-    "$t/replay" /path/to/busy-aircraft.json
+An unknown-length GET uses the remote request timeout (5 seconds by default,
+overridable with command 0x32). Time spent connecting and retrying counts
+towards this budget. For a POST with an unknown-length response the clock
+starts after the response headers, so the upload is excluded. This guard
+applies to reading and packing the body. It does not interrupt DNS, TLS
+setup or header parsing. Known-length transfers and user-port replay keep
+their existing timeout policies.
 
-This exercises the production body reader with simulated SDK reads.
-It does not test ESP32 heap fragmentation, TLS timing or the user port.
+ESP-IDF 4.4.6 can wait for multiple transport reads inside one HTTP read.
+An endless sequence of short chunks can keep resetting a per-read timeout.
+The build redirects esp_transport_read only in the esp_http_client component.
+The guard is task-local and active only while buffering an unknown body.
+Each transport read gets at most the remaining time. A late completion
+discards the reader and returns NETWORK_ERROR before advertising a payload.
+The HTTP client is closed on failure. No SDK source changes are required.
+
+## Offline host tests
+
+Run from the firmware root with a C++11 compiler and zlib development files.
+
+    sh tests/run.sh
+
+The default fixture is generated in memory. No firmware build, network,
+live API, credentials, hardware or captured data is required. To use the
+firmware's zlib sources instead, point ZLIB_SRC at the extracted directory
+and provide a C compiler. An optional file argument replaces the generated
+fixture with a compressible body larger than 65,535 bytes.
+
+    ZLIB_SRC=build/_deps/wic64_zlib-src sh tests/run.sh
+    sh tests/run.sh /path/to/large.json
+
+The tests exercise the production reader and deadline with simulated
+decoded reads, a deterministic clock and simulated transport reads.
+They check exact replay through 178,808 bytes, the 65,535-byte boundary,
+short reads, missing terminators, failed reads, incompressible input,
+legacy limits, aborts and subsequent requests. Slow streams are exercised
+before and during compression, including a framing-only stall, a custom
+timeout and millisecond counter wraparound. These tests do not exercise
+ESP-IDF networking, the ESP32 heap or physical user-port timing.
